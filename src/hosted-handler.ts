@@ -18,6 +18,14 @@ export function registrationValid(value: unknown): boolean {
 }
 function oauthError(error: string, status = 400): Response { return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } }); }
 
+/** Registration-only diagnostic: one fixed, allowlisted category per rejected
+ *  /register 400. Never carries the request, body, URL, headers, exception
+ *  message, provider description, identifiers, credentials or personal data. */
+export type RegistrationRejection = 'malformed_json' | 'invalid_metadata' | 'unclassified';
+export function logRegistrationRejection(category: RegistrationRejection): void {
+  try { console.log(JSON.stringify({ event: 'registration_rejected', category })); } catch { /* diagnostic must never change the response */ }
+}
+
 
 export async function hostedFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -37,9 +45,9 @@ export async function hostedFetch(request: Request, env: Env, ctx: ExecutionCont
       if (request.method === 'POST') {
         const body = await boundedBody(request); if (body === null) return oauthError('invalid_request', 413);
         if (url.pathname === '/register') {
-          if (!request.headers.get('Content-Type')?.startsWith('application/json')) return oauthError('invalid_client_metadata');
-          let value: unknown; try { value = JSON.parse(body); } catch { return oauthError('invalid_client_metadata'); }
-          if (!registrationValid(value)) return oauthError('invalid_redirect_uri');
+          if (!request.headers.get('Content-Type')?.startsWith('application/json')) { logRegistrationRejection('unclassified'); return oauthError('invalid_client_metadata'); }
+          let value: unknown; try { value = JSON.parse(body); } catch { logRegistrationRejection('malformed_json'); return oauthError('invalid_client_metadata'); }
+          if (!registrationValid(value)) { logRegistrationRejection('invalid_metadata'); return oauthError('invalid_redirect_uri'); }
           if (!(await admissionStub(env).admission('dcr', {}))) return oauthError('temporarily_unavailable', 429);
         }
         request = new Request(request, { body });
@@ -49,6 +57,9 @@ export async function hostedFetch(request: Request, env: Env, ctx: ExecutionCont
           if (!props || typeof props.login !== 'string' || !(await grantIdentityAllowed(env, props.login, props.admissionEpoch))) throw new OAuthError('invalid_grant', { description: 'Owner approval is required. Reconnect after approval.' });
         },
       });
-      return await provider.fetch(request, env, ctx);
+      const response = await provider.fetch(request, env, ctx);
+      // Provider-side registration rejections expose no verified reason here.
+      if (url.pathname === '/register' && request.method === 'POST' && response.status === 400) logRegistrationRejection('unclassified');
+      return response;
     } catch { return oauthError('temporarily_unavailable', 503); }
 }
