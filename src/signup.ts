@@ -23,6 +23,20 @@ export async function ownerIdentity(request: Request, env: Env): Promise<{ email
   const identity = await verifyAccessJwt(request, { ...env, ACCESS_AUD: audience });
   return identity && normalizeEmail(identity.email) === normalizeEmail(owner) ? identity : null;
 }
+function ownerSupplementReadback(env: Env, email: string, records: AdmissionRecord[]): string {
+  const policy = quotaPolicy(env);
+  if (!policy || policy === 'invalid') return '';
+
+  const verifiedEmail = normalizeEmail(email);
+  const matches = records.filter(record => normalizeEmail(record.email) === verifiedEmail);
+  const [record] = matches;
+  if (matches.length !== 1 || !record || !eligible(record, policy) ||
+      !record.id || !Number.isSafeInteger(record.epoch) || record.epoch < 0) return '';
+
+  const declaration = escapeHtml(`${record.id}:${record.epoch}`);
+  return `<p>Owner allowance declaration <code id="owner-weekly-supplement">${declaration}</code></p>`;
+}
+
 export async function pendingPage(env: Env, email: string, request?: Request): Promise<Response> {
   const record = await admissionRecord(env, email, true);
   if (!record) return privatePage('<h1>Request capacity reached</h1><p>Please try later.</p>', 429);
@@ -52,7 +66,8 @@ export async function signupHandler(request: Request, env: Env): Promise<Respons
     if (url.pathname !== '/admin' || request.method !== 'GET') return privatePage('Not found', 404);
     const records = await stub.admission('list', {}) as AdmissionRecord[];
     const nonces = await stub.admission('nonce', { email: owner.email }) as Record<string, string>;
-    return privatePage(`<h1>Access requests</h1><p>${isStaging(env) ? 'Approval enables a Bee connection during the bounded test window.' : 'Approval enables a Bee connection.'} Denial immediately blocks subsequent token exchanges and data requests; it does not claim to revoke an upstream Bee credential.</p>${records.map(r => `<section><p>${escapeHtml(r.email)} — ${r.status}</p>${['approved', 'denied'].map(status => `<form method="POST" action="/admin/decision"><input type="hidden" name="id" value="${r.id}"><input type="hidden" name="nonce" value="${nonces[`${r.id}:${status}`]}"><input type="hidden" name="status" value="${status}"><button>${status === 'approved' ? 'Approve' : 'Deny'}</button></form>`).join('')}</section>`).join('') || '<p>No requests.</p>'}`, 200, 'same-origin');
+    const supplement = ownerSupplementReadback(env, owner.email, records);
+    return privatePage(`<h1>Access requests</h1><p>${isStaging(env) ? 'Approval enables a Bee connection during the bounded test window.' : 'Approval enables a Bee connection.'} Denial immediately blocks subsequent token exchanges and data requests; it does not claim to revoke an upstream Bee credential.</p>${supplement}${records.map(r => `<section><p>${escapeHtml(r.email)} — ${r.status}</p>${['approved', 'denied'].map(status => `<form method="POST" action="/admin/decision"><input type="hidden" name="id" value="${r.id}"><input type="hidden" name="nonce" value="${nonces[`${r.id}:${status}`]}"><input type="hidden" name="status" value="${status}"><button>${status === 'approved' ? 'Approve' : 'Deny'}</button></form>`).join('')}</section>`).join('') || '<p>No requests.</p>'}`, 200, 'same-origin');
   }
   if (url.pathname === '/signup/retry') {
     const identity = await verifyAccessJwt(request, env); if (!identity) return privatePage('Email verification required', 403);

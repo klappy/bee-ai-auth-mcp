@@ -10,7 +10,7 @@ import production from '../src/hosted';
 import { __resetJwksCacheForTests } from '../src/access';
 
 const origin = 'https://staging.example.test', owner = 'owner@example.test';
-let env: any, bridge: any, jwt: string, visitorJwt: string;
+let env: any, bridge: any, jwt: string, visitorJwt: string, nonOwnerAdminJwt: string;
 let entry = staging;
 const ctx = { waitUntil: () => {} } as unknown as ExecutionContext;
 beforeEach(async () => {
@@ -21,7 +21,9 @@ beforeEach(async () => {
     return Response.json({ keys: [jwk] });
   });
   const mint = (email: string, audience: string) => new SignJWT({ email }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).setIssuer('https://team.example.test').setAudience(audience).setIssuedAt().setExpirationTime('5m').sign(keys.privateKey);
-  jwt = await mint(owner, 'owner-aud'); visitorJwt = await mint('visitor@example.test', 'signup-aud');
+  jwt = await mint(owner, 'owner-aud');
+  visitorJwt = await mint('visitor@example.test', 'signup-aud');
+  nonOwnerAdminJwt = await mint('visitor@example.test', 'owner-aud');
   const values = new Map<string, unknown>();
   const storage = { get: async (key: string) => structuredClone(values.get(key)), put: async (key: string, value: unknown) => { values.set(key, structuredClone(value)); } };
   bridge = Object.create(BeeBridge.prototype);
@@ -47,6 +49,54 @@ describe.each(['staging', 'production'])('rendered owner form with real JWT in %
     env.BEE_ENVIRONMENT = runtime;
     if (runtime === 'production') { env.ADMIN_ACCESS_AUD = env.STAGING_PREVIEW_AUD; env.ADMIN_OWNER_EMAIL = env.STAGING_OWNER_EMAIL; delete env.STAGING_PREVIEW_AUD; delete env.STAGING_OWNER_EMAIL; }
   });
+  const readbackId = 'owner-weekly-supplement';
+  function enableQuota() {
+    env.SELF_SERVICE_ENABLED = 'true';
+    env.SELF_SERVICE_READ_LIMIT = '700';
+    env.SELF_SERVICE_POLICY_VERSION = 'synthetic';
+  }
+
+  it('shows only the authenticated owner’s current admission declaration with private response headers', async () => {
+    enableQuota();
+    const own = await bridge.admission('enroll', { email: owner });
+    const other = await bridge.admission('enroll', { email: 'visitor@example.test' });
+    // A nonzero epoch distinguishes the current authoritative value from an assumed default.
+    const records = await bridge.admission('list', {});
+    const stored = records.find((record: { id: string }) => record.id === own.id);
+    stored.epoch = 3;
+    await bridge.ctx.storage.put('signup:authority', { records });
+
+    const response = await request('/admin');
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    const html = await response.text();
+    expect(html).toContain(`<code id="${readbackId}">${own.id}:3</code>`);
+    expect(html).not.toContain(`${other.id}:${other.epoch}</code>`);
+    expect(html.match(new RegExp(readbackId, 'g'))).toHaveLength(1);
+
+    for (const token of ['', visitorJwt, nonOwnerAdminJwt]) {
+      const denied = await request('/admin', {}, token);
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).not.toContain(own.id);
+    }
+  });
+
+  it('omits the provision readback for missing, unsupported, ineligible or ambiguous owner records', async () => {
+    enableQuota();
+    expect(await (await request('/admin')).text()).not.toContain(readbackId);
+
+    const pending = await bridge.admission('signup', { email: owner });
+    expect(await (await request('/admin')).text()).not.toContain(readbackId);
+
+    await bridge.admission('enroll', { email: owner });
+    env.SELF_SERVICE_ENABLED = 'false';
+    expect(await (await request('/admin')).text()).not.toContain(readbackId);
+    enableQuota();
+    const records = await bridge.admission('list', {});
+    await bridge.ctx.storage.put('signup:authority', { records: [...records, { ...pending, id: 'synthetic-ambiguous' }] });
+    expect(await (await request('/admin')).text()).not.toContain(readbackId);
+  });
+
   it('preserves a same-origin browser POST Origin without cross-origin referrer disclosure', async () => {
     const { response, forms } = await pageForms();
     // Fetch §3.2 serializes a navigation POST Origin as null under no-referrer.

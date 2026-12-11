@@ -1,5 +1,5 @@
 # Weekly account allowance supplement — source order
 
-Coordination: [service handoff](https://github.com/klappy/bee-ai-auth-mcp/issues/51#issuecomment-7631029013), order revision `5b3b9477d0754a2e7768f2ddcddb1805a62beeb7`.
+Coordination: [service handoff](https://github.com/klappy/bee-ai-auth-mcp/issues/51#issuecomment-7631029013), amendment revision `bec9941dd45641e0b1efc4c99e7581175a0be52f`.
 
-Draft source and synthetic validation only. The account-local supplement is inert without a trusted stored entitlement. Real binding, staging and release require separate authorization.
+Draft source and synthetic validation only. The optional private owner declaration is off by default. Real binding, staging and release require separate authorization. See [operator runbook](../docs/owner-weekly-supplement.md).
