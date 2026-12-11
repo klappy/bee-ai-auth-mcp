@@ -13,7 +13,21 @@ export function eligible(record: AdmissionRecord | null, policy: ReturnType<type
 }
 export type Reservation = { account: string; epoch: number; month: string; policy: string; limit: number; expires: number; status: 'reserved' | 'committed' | 'refunded' };
 export type Period = { used: number; limit: number; policy: string; renewsAt: string };
-export type QuotaState = { latestMonth?: string; periods: Record<string, Period>; reservations: Record<string, Reservation> };
+type WeeklySupplement = {
+  enabled: boolean;
+  accountId: string;
+  epoch: number;
+  extraReads: number;
+  expiresAt?: number;
+};
+
+export type QuotaState = {
+  latestMonth?: string;
+  periods: Record<string, Period>;
+  reservations: Record<string, Reservation>;
+  // Trusted account-local storage only. No request or default seeds this field.
+  weeklySupplement?: WeeklySupplement;
+};
 export type QuotaInput = { email: string; epoch: number; reservation?: string };
 export type QuotaResult = { ok: boolean; reason?: string; reservation?: string; used?: number; reserved?: number; limit?: number; remaining?: number; policy?: string; renewsAt?: string };
 export type QuotaOperation = 'usage' | 'reserve' | 'commit' | 'refund';
@@ -31,6 +45,26 @@ export function quotaWeek(now: number): { month: string; renewsAt: string } {
 }
 /** @deprecated period is weekly; kept so older callers fail loudly at type level rather than silently. */
 export const quotaMonth = quotaWeek;
+
+const MAX_WEEKLY_SUPPLEMENT = 700;
+
+function effectiveLimit(base: number, record: AdmissionRecord, supplement: WeeklySupplement | undefined, now: number): number {
+  if (
+    supplement?.enabled !== true ||
+    supplement.accountId !== record.id ||
+    supplement.epoch !== record.epoch ||
+    !Number.isSafeInteger(supplement.extraReads) ||
+    supplement.extraReads < 1 ||
+    supplement.extraReads > MAX_WEEKLY_SUPPLEMENT ||
+    (supplement.expiresAt !== undefined &&
+      (!Number.isSafeInteger(supplement.expiresAt) || supplement.expiresAt <= now))
+  ) {
+    return base;
+  }
+
+  const combined = base + supplement.extraReads;
+  return Number.isSafeInteger(combined) ? combined : base;
+}
 export function quotaTransition(state: QuotaState, record: AdmissionRecord | null, policy: ReturnType<typeof quotaPolicy>, op: QuotaOperation, input: QuotaInput, now = Date.now()): QuotaResult {
   for (const [id, r] of Object.entries(state.reservations)) if (r.expires <= now) delete state.reservations[id];
   // Only the newest period and periods with an unexpired settlement lease stay.
@@ -41,10 +75,10 @@ export function quotaTransition(state: QuotaState, record: AdmissionRecord | nul
     if (!r || r.account !== record?.id || r.epoch !== input.epoch || r.status === 'committed') return { ok: false, reason: 'invalid_reservation' };
     r.status = 'refunded'; return { ok: true };
   }
-  if (!policy || policy === 'invalid' || !eligible(record, policy, input.epoch)) return { ok: false, reason: 'unavailable' };
+  if (!record || !policy || policy === 'invalid' || !eligible(record, policy, input.epoch)) return { ok: false, reason: 'unavailable' };
   if (op === 'commit') {
     const original = r && state.periods[r.month];
-    if (!r || !original || r.account !== record!.id || r.epoch !== input.epoch || r.policy !== original.policy || r.limit !== original.limit || r.status === 'refunded') return { ok: false, reason: 'invalid_reservation' };
+    if (!r || !original || r.account !== record.id || r.epoch !== input.epoch || r.policy !== original.policy || r.limit !== original.limit || r.status === 'refunded') return { ok: false, reason: 'invalid_reservation' };
     if (r.status === 'reserved') { r.status = 'committed'; original.used++; }
     return { ok: true };
   }
@@ -53,12 +87,14 @@ export function quotaTransition(state: QuotaState, record: AdmissionRecord | nul
   state.latestMonth = month;
   const period = state.periods[month] ??= { used: 0, limit: policy.limit, policy: policy.version, renewsAt };
   const active = Object.values(state.reservations).filter(r => r.month === month && r.status === 'reserved').length;
-  const usage = { used: period.used, reserved: active, limit: period.limit, remaining: Math.max(0, period.limit - period.used - active), policy: period.policy, renewsAt: period.renewsAt };
+  // Keep period.limit and lease.limit identical so settlement survives expiry or revocation.
+  const limit = effectiveLimit(period.limit, record, state.weeklySupplement, now);
+  const usage = { used: period.used, reserved: active, limit, remaining: Math.max(0, limit - period.used - active), policy: period.policy, renewsAt: period.renewsAt };
   if (op === 'usage') return { ok: true, ...usage };
   if (op === 'reserve') {
     if (usage.remaining === 0) return { ok: false, reason: 'allowance_exhausted', ...usage };
     const id = crypto.randomUUID();
-    state.reservations[id] = { account: record!.id, epoch: input.epoch, month, policy: period.policy, limit: period.limit, expires: now + LEASE_MS, status: 'reserved' };
+    state.reservations[id] = { account: record.id, epoch: input.epoch, month, policy: period.policy, limit: period.limit, expires: now + LEASE_MS, status: 'reserved' };
     return { ok: true, reservation: id };
   }
   return { ok: false, reason: 'invalid_operation' };

@@ -9,7 +9,7 @@ vi.mock('agents/mcp', () => ({ createMcpHandler: () => async () => new Response(
 import { BeeBridge } from '../src/staging';
 import { McpApiHandler } from '../src/mcp-api';
 import { signupHandler } from '../src/signup';
-import { meteredRead } from '../src/quota';
+import { meteredRead, type QuotaState } from '../src/quota';
 
 function fixture(limit = '2') {
   const data = new Map<string, unknown>(); let tail = Promise.resolve();
@@ -106,4 +106,32 @@ it('denial while upstream is running discards successful data; exception refunds
   const another = await bridge.admission('enroll', { email: 'other@example.test' });
   expect(await meteredRead(env, another.email, another.epoch, async () => { throw new Error('private synthetic diagnostic'); })).toEqual({ error: 'unavailable' });
   expect(await bridge.quota('usage', { email: another.email, epoch: another.epoch })).toMatchObject({ used: 0, reserved: 0 });
+});
+
+it('only the exhausted account with a supplement can reserve its last extra unit concurrently', async () => {
+  const { env, bridge, data } = fixture('1');
+  const owner = await bridge.admission('enroll', { email });
+  const peer = await bridge.admission('enroll', { email: 'peer@example.test' });
+  const read = vi.fn(async () => ({ ok: true }));
+  const ownerRead = () => meteredRead(env, owner.email, owner.epoch, read);
+  const peerRead = () => meteredRead(env, peer.email, peer.epoch, read);
+  expect(await ownerRead()).toHaveProperty('result.ok', true);
+  expect(await peerRead()).toHaveProperty('result.ok', true);
+  expect(await ownerRead()).toMatchObject({ error: 'allowance_exhausted' });
+  expect(await peerRead()).toMatchObject({ error: 'allowance_exhausted' });
+
+  const key = `quota:account:${owner.id}`;
+  const state = data.get(key) as QuotaState;
+  data.set(key, {
+    ...state,
+    weeklySupplement: { enabled: true, accountId: owner.id, epoch: owner.epoch, extraReads: 1 },
+  } satisfies QuotaState);
+
+  expect(await bridge.quota('usage', { email: owner.email, epoch: owner.epoch })).toMatchObject({ limit: 2, used: 1, remaining: 1 });
+  const results = await Promise.all([ownerRead(), peerRead(), ownerRead(), ownerRead()]);
+  expect(results.filter(result => 'result' in result)).toHaveLength(1);
+  expect(results[1]).toMatchObject({ error: 'allowance_exhausted' });
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(await bridge.quota('usage', { email: owner.email, epoch: owner.epoch })).toMatchObject({ limit: 2, used: 2, remaining: 0 });
+  expect(await bridge.quota('usage', { email: peer.email, epoch: peer.epoch })).toMatchObject({ limit: 1, used: 1, remaining: 0 });
 });

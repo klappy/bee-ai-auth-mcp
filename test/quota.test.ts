@@ -79,3 +79,84 @@ describe('atomic transitions', () => {
     expect(run('commit', old, feb + 180_000).ok).toBe(false);
   });
 });
+
+describe('account-local weekly supplement', () => {
+  const supplement = { enabled: true, accountId: record.id, epoch: record.epoch, extraReads: 2 };
+
+  it('adds a fixed allowance to an already-used week and does not grant again on readback', () => {
+    const { state, run } = fixture();
+    for (let i = 0; i < policy.limit; i++) {
+      expect(run('commit', run('reserve').reservation).ok).toBe(true);
+    }
+    expect(run('reserve').reason).toBe('allowance_exhausted');
+    state.weeklySupplement = { ...supplement };
+    expect(run('usage')).toMatchObject({ limit: 4, used: 2, reserved: 0, remaining: 2 });
+    expect(run('commit', run('reserve').reservation).ok).toBe(true);
+    state.weeklySupplement = { ...supplement };
+    expect(run('usage')).toMatchObject({ limit: 4, used: 3, reserved: 0, remaining: 1 });
+    expect(state.periods[quotaWeek(start).month]).toMatchObject({ limit: 2, used: 3 });
+  });
+
+  it.each([
+    ['disabled', { enabled: false }],
+    ['different account', { accountId: 'synthetic-other' }],
+    ['stale entitlement epoch', { epoch: 1 }],
+    ['fractional supplement', { extraReads: 1.5 }],
+    ['negative supplement', { extraReads: -1 }],
+    ['over the ceiling', { extraReads: 701 }],
+    ['expired at the boundary', { expiresAt: start }],
+    ['malformed expiry', { expiresAt: Number.NaN }],
+  ] as const)('keeps the baseline for %s', (_case, override) => {
+    const { state, run } = fixture();
+    state.weeklySupplement = { ...supplement, ...override };
+    expect(run('usage')).toMatchObject({ limit: 2, remaining: 2 });
+  });
+
+  it('keeps policy and admission checks in force', () => {
+    const { state, run } = fixture();
+    state.weeklySupplement = { ...supplement };
+    expect(run('reserve', undefined, start, policy, { epoch: 1 })).toEqual({ ok: false, reason: 'unavailable' });
+    expect(run('reserve', undefined, start, null)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(run('reserve', undefined, start, 'invalid')).toEqual({ ok: false, reason: 'unavailable' });
+  });
+
+  it('settles original leases after revocation without restoring the baseline credits already spent', () => {
+    const { state, run } = fixture();
+    const base = run('reserve').reservation!;
+    state.weeklySupplement = { ...supplement };
+    const commit = run('reserve').reservation!;
+    const refund = run('reserve').reservation!;
+    expect(state.reservations[refund].limit).toBe(policy.limit);
+    delete state.weeklySupplement;
+    expect(run('usage')).toMatchObject({ limit: 2, used: 0, reserved: 3, remaining: 0 });
+    expect(run('commit', base).ok).toBe(true);
+    expect(run('commit', commit).ok).toBe(true);
+    expect(run('commit', commit).ok).toBe(true);
+    expect(run('refund', refund).ok).toBe(true);
+    expect(run('refund', refund).ok).toBe(true);
+    expect(run('usage')).toMatchObject({ limit: 2, used: 2, reserved: 0, remaining: 0 });
+    expect(run('reserve').reason).toBe('allowance_exhausted');
+  });
+
+  it('renews the durable supplement while settling the already-issued lease in its original UTC week', () => {
+    const { state, run } = fixture();
+    state.weeklySupplement = { ...supplement };
+    const old = run('reserve').reservation!;
+    const nextWeek = start + 60_000;
+    expect(run('usage', undefined, nextWeek)).toMatchObject({ limit: 4, used: 0, reserved: 0, remaining: 4 });
+    expect(run('commit', old, nextWeek).ok).toBe(true);
+    expect(state.periods[quotaWeek(start).month]).toMatchObject({ limit: 2, used: 1 });
+    expect(run('usage', undefined, nextWeek)).toMatchObject({ limit: 4, used: 0, reserved: 0 });
+  });
+
+  it('settles a pre-expiry commitment after expiry with the original limit and usage', () => {
+    const { state, run } = fixture();
+    state.weeklySupplement = { ...supplement, expiresAt: start + 1_000 };
+    for (let i = 0; i < policy.limit; i++) {
+      expect(run('commit', run('reserve').reservation).ok).toBe(true);
+    }
+    const lease = run('reserve').reservation!;
+    expect(run('commit', lease, start + 1_000).ok).toBe(true);
+    expect(run('usage', undefined, start + 1_000)).toMatchObject({ limit: 2, used: 3, remaining: 0 });
+  });
+});
