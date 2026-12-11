@@ -13,6 +13,8 @@ export interface Env {
   SELF_SERVICE_ENABLED?: string;
   SELF_SERVICE_READ_LIMIT?: string;
   SELF_SERVICE_POLICY_VERSION?: string;
+  /** Private optional owner admission ID and epoch, in the form "id:epoch". */
+  BEE_OWNER_WEEKLY_SUPPLEMENT?: string;
   STAGING_PREVIEW_AUD?: string;
   STAGING_OWNER_EMAIL?: string;
   /** Optional staging owner-only aggregate observation; absent is disabled. */

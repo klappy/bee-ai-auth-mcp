@@ -19,6 +19,7 @@ export type QuotaResult = { ok: boolean; reason?: string; reservation?: string; 
 export type QuotaOperation = 'usage' | 'reserve' | 'commit' | 'refund';
 // Operational request lease, not an allowance reset or a commercial period.
 const LEASE_MS = 120_000;
+const OWNER_WEEKLY_SUPPLEMENT = 700;
 // Allowance period: one UTC week starting Monday 00:00:00Z (owner ruling 2026-09-12: 700 reads per week).
 // The period key is the ISO date of that Monday, so keys sort chronologically and need no ISO-year handling.
 // Stored field names (`month`, `latestMonth`) are kept for state compatibility; they hold the week key.
@@ -31,7 +32,7 @@ export function quotaWeek(now: number): { month: string; renewsAt: string } {
 }
 /** @deprecated period is weekly; kept so older callers fail loudly at type level rather than silently. */
 export const quotaMonth = quotaWeek;
-export function quotaTransition(state: QuotaState, record: AdmissionRecord | null, policy: ReturnType<typeof quotaPolicy>, op: QuotaOperation, input: QuotaInput, now = Date.now()): QuotaResult {
+export function quotaTransition(state: QuotaState, record: AdmissionRecord | null, policy: ReturnType<typeof quotaPolicy>, op: QuotaOperation, input: QuotaInput, now = Date.now(), hasOwnerSupplement = false): QuotaResult {
   for (const [id, r] of Object.entries(state.reservations)) if (r.expires <= now) delete state.reservations[id];
   // Only the newest period and periods with an unexpired settlement lease stay.
   // The durable high-water mark prevents a rolled-back clock recreating a bucket.
@@ -53,7 +54,10 @@ export function quotaTransition(state: QuotaState, record: AdmissionRecord | nul
   state.latestMonth = month;
   const period = state.periods[month] ??= { used: 0, limit: policy.limit, policy: policy.version, renewsAt };
   const active = Object.values(state.reservations).filter(r => r.month === month && r.status === 'reserved').length;
-  const usage = { used: period.used, reserved: active, limit: period.limit, remaining: Math.max(0, period.limit - period.used - active), policy: period.policy, renewsAt: period.renewsAt };
+  // Settlement always uses the original base period and lease limits.
+  const supplementedLimit = period.limit + OWNER_WEEKLY_SUPPLEMENT;
+  const limit = hasOwnerSupplement && Number.isSafeInteger(supplementedLimit) ? supplementedLimit : period.limit;
+  const usage = { used: period.used, reserved: active, limit, remaining: Math.max(0, limit - period.used - active), policy: period.policy, renewsAt: period.renewsAt };
   if (op === 'usage') return { ok: true, ...usage };
   if (op === 'reserve') {
     if (usage.remaining === 0) return { ok: false, reason: 'allowance_exhausted', ...usage };

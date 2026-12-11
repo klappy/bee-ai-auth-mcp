@@ -9,7 +9,7 @@ const start = Date.parse('2026-02-01T23:59:30Z');
 function fixture() {
   const state: QuotaState = { periods: {}, reservations: {} };
   const user = { ...record };
-  const run = (op: QuotaOperation, reservation?: string, now = start, p: ReturnType<typeof quotaPolicy> = policy, input: Partial<QuotaInput> = {}) => quotaTransition(state, user, p, op, { email: user.email, epoch: user.epoch, reservation, ...input }, now);
+  const run = (op: QuotaOperation, reservation?: string, now = start, p: ReturnType<typeof quotaPolicy> = policy, input: Partial<QuotaInput> = {}, hasOwnerSupplement = false) => quotaTransition(state, user, p, op, { email: user.email, epoch: user.epoch, reservation, ...input }, now, hasOwnerSupplement);
   return { state, user, run };
 }
 describe('weekly policy and eligibility', () => {
@@ -77,5 +77,28 @@ describe('atomic transitions', () => {
     expect(run('usage', undefined, feb)).toMatchObject({ used: 0, reserved: 1, remaining: 1 });
     run('usage', undefined, feb + 180_000); expect(Object.keys(state.periods)).toEqual(['2026-02-02']);
     expect(run('commit', old, feb + 180_000).ok).toBe(false);
+  });
+});
+
+describe('owner supplement accounting', () => {
+  it('reports a fixed effective limit without changing the original period or lease', () => {
+    const { state, run } = fixture();
+    const first = run('reserve').reservation!;
+    expect(run('commit', first).ok).toBe(true);
+    const read = (op: QuotaOperation) => run(op, undefined, start, policy, {}, true);
+    expect(read('usage')).toMatchObject({ limit: 702, used: 1, remaining: 701 });
+    const lease = read('reserve').reservation!;
+    expect(state.reservations[lease].limit).toBe(2);
+    expect(state.periods[quotaWeek(start).month].limit).toBe(2);
+    expect(read('usage')).toMatchObject({ limit: 702, used: 1, reserved: 1, remaining: 700 });
+    expect(run('refund', lease).ok).toBe(true);
+    expect(run('refund', lease).ok).toBe(true);
+    expect(run('usage')).toMatchObject({ limit: 2, used: 1, reserved: 0, remaining: 1 });
+  });
+
+  it('keeps the base limit if the supplement would overflow safe integer accounting', () => {
+    const { run } = fixture();
+    const limit = Number.MAX_SAFE_INTEGER;
+    expect(run('usage', undefined, start, { limit, version: 'overflow-check' }, {}, true)).toMatchObject({ limit, remaining: limit });
   });
 });

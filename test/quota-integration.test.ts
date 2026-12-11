@@ -9,7 +9,7 @@ vi.mock('agents/mcp', () => ({ createMcpHandler: () => async () => new Response(
 import { BeeBridge } from '../src/staging';
 import { McpApiHandler } from '../src/mcp-api';
 import { signupHandler } from '../src/signup';
-import { meteredRead } from '../src/quota';
+import { meteredRead, quotaWeek, type QuotaState } from '../src/quota';
 
 function fixture(limit = '2') {
   const data = new Map<string, unknown>(); let tail = Promise.resolve();
@@ -22,9 +22,9 @@ function fixture(limit = '2') {
 }
 const email = 'synthetic@example.test';
 beforeEach(() => { vi.clearAllMocks(); calls.tools.clear(); vi.useFakeTimers(); vi.setSystemTime(Date.parse('2026-09-10T16:00:00Z')); calls.runtime.mockResolvedValue(true); calls.verify.mockResolvedValue({ email }); });
-async function connected(env: any, bridge: any) {
-  const record = await bridge.admission('enroll', { email });
-  const props = { login: email, beeToken: 'synthetic-token', admissionEpoch: record.epoch };
+async function connected(env: any, bridge: any, login = email) {
+  const record = await bridge.admission('enroll', { email: login });
+  const props = { login, beeToken: 'synthetic-token', admissionEpoch: record.epoch };
   const request = new Request('https://staging.example.test/mcp');
   expect((await McpApiHandler.fetch(request, env, { props } as any)).status).toBe(200);
   return record;
@@ -106,4 +106,116 @@ it('denial while upstream is running discards successful data; exception refunds
   const another = await bridge.admission('enroll', { email: 'other@example.test' });
   expect(await meteredRead(env, another.email, another.epoch, async () => { throw new Error('private synthetic diagnostic'); })).toEqual({ error: 'unavailable' });
   expect(await bridge.quota('usage', { email: another.email, epoch: another.epoch })).toMatchObject({ used: 0, reserved: 0 });
+});
+
+async function quotaClient(env: any, bridge: any, login: string) {
+  const record = await connected(env, bridge, login);
+  const read = calls.tools.get('bee_read')!;
+  const usage = calls.tools.get('bee_usage')!;
+  return {
+    record,
+    read: async () => text(await read({ path: '/v1/facts' })),
+    usage: async () => text(await usage({})),
+  };
+}
+
+it('only the bound owner gets the fixed supplement through the hosted MCP tools and renews in UTC', async () => {
+  const { env, bridge, data } = fixture('1');
+  env.STAGING_OWNER_EMAIL = '  SYNTHETIC@EXAMPLE.TEST  ';
+  const owner = await quotaClient(env, bridge, email);
+  const peer = await quotaClient(env, bridge, 'peer@example.test');
+  const fetch = vi.fn(async () => Response.json({ facts: [] }));
+  calls.container.mockReturnValue({ fetch });
+
+  for (const client of [owner, peer]) {
+    expect(await client.read()).toMatchObject({ status: 200 });
+    expect(await client.read()).toMatchObject({ error: 'allowance_exhausted' });
+  }
+  const declaration = `${owner.record.id}:${owner.record.epoch}`;
+  env.BEE_OWNER_WEEKLY_SUPPLEMENT = declaration;
+  expect(await owner.usage()).toMatchObject({ limit: 701, used: 1, remaining: 700, renewsAt: '2026-09-14T00:00:00.000Z' });
+  expect(await owner.read()).toMatchObject({ status: 200 });
+  env.BEE_OWNER_WEEKLY_SUPPLEMENT = declaration;
+  expect(await owner.usage()).toMatchObject({ limit: 701, used: 2, remaining: 699 });
+  expect(await peer.read()).toMatchObject({ error: 'allowance_exhausted' });
+  expect(await peer.usage()).toMatchObject({ limit: 1, used: 1, remaining: 0 });
+
+  // Seed the synthetic account at the final supplemental unit to test the transaction boundary.
+  const key = `quota:account:${owner.record.id}`;
+  const state = data.get(key) as QuotaState;
+  const priorWeek = quotaWeek(Date.now()).month;
+  state.periods[priorWeek].used = 700;
+  data.set(key, state);
+  const outcomes = await Promise.all([owner.read(), owner.read(), owner.read()]);
+  expect(outcomes.filter(result => result.status === 200)).toHaveLength(1);
+  expect(outcomes.filter(result => result.error === 'allowance_exhausted')).toHaveLength(2);
+
+  vi.setSystemTime(Date.parse('2026-09-13T23:59:59Z'));
+  expect(await owner.usage()).toMatchObject({ limit: 701, used: 701, remaining: 0 });
+  vi.setSystemTime(Date.parse('2026-09-14T00:00:00Z'));
+  expect(await owner.usage()).toMatchObject({ limit: 701, used: 0, remaining: 701, renewsAt: '2026-09-21T00:00:00.000Z' });
+  expect(await peer.usage()).toMatchObject({ limit: 1, used: 0, remaining: 1 });
+  expect(await owner.read()).toMatchObject({ status: 200 });
+  expect(fetch).toHaveBeenCalledTimes(5);
+});
+
+it('keeps the baseline for absent or malformed declarations, stale epochs and unmatched owners', async () => {
+  const { env, bridge } = fixture('1');
+  const owner = await quotaClient(env, bridge, email);
+  const peer = await quotaClient(env, bridge, 'peer@example.test');
+  const valid = `${owner.record.id}:${owner.record.epoch}`;
+  const peerDeclaration = `${peer.record.id}:${peer.record.epoch}`;
+
+  const cases = [
+    { ownerEmail: email, declaration: undefined },
+    { ownerEmail: email, declaration: `${valid}:700` },
+    { ownerEmail: email, declaration: `${owner.record.id}:${owner.record.epoch + 1}` },
+    { ownerEmail: email, declaration: peerDeclaration },
+    { ownerEmail: peer.record.email, declaration: valid },
+    { ownerEmail: undefined, declaration: valid },
+  ];
+  env.ADMIN_OWNER_EMAIL = email;
+  for (const { ownerEmail, declaration } of cases) {
+    env.STAGING_OWNER_EMAIL = ownerEmail;
+    env.BEE_OWNER_WEEKLY_SUPPLEMENT = declaration;
+    expect(await owner.usage()).toMatchObject({ limit: 1, remaining: 1 });
+    expect(await peer.usage()).toMatchObject({ limit: 1, remaining: 1 });
+  }
+
+  env.STAGING_OWNER_EMAIL = email;
+  env.BEE_OWNER_WEEKLY_SUPPLEMENT = valid;
+  const staleGrant = { props: { login: email, beeToken: 'synthetic-token', admissionEpoch: owner.record.epoch + 1 } };
+  const request = new Request('https://staging.example.test/mcp');
+  expect((await McpApiHandler.fetch(request, env, staleGrant as any)).status).toBe(403);
+
+  env.BEE_ENVIRONMENT = 'production';
+  env.STAGING_OWNER_EMAIL = peer.record.email;
+  env.BEE_OWNER_WEEKLY_SUPPLEMENT = peerDeclaration;
+  expect(await peer.usage()).toMatchObject({ limit: 1, remaining: 1 });
+  env.BEE_OWNER_WEEKLY_SUPPLEMENT = valid;
+  expect(await owner.usage()).toMatchObject({ limit: 701, remaining: 701 });
+});
+
+it('settles a supplemental read issued before declaration removal and blocks new reservations', async () => {
+  const { env, bridge, data } = fixture('1');
+  env.STAGING_OWNER_EMAIL = email;
+  const owner = await quotaClient(env, bridge, email);
+  env.BEE_OWNER_WEEKLY_SUPPLEMENT = `${owner.record.id}:${owner.record.epoch}`;
+  const fetch = vi.fn(async () => Response.json({ facts: [] }));
+  calls.container.mockReturnValue({ fetch });
+  expect(await owner.read()).toMatchObject({ status: 200 });
+
+  fetch.mockImplementationOnce(async () => {
+    delete env.BEE_OWNER_WEEKLY_SUPPLEMENT;
+    expect(await owner.usage()).toMatchObject({ limit: 1, used: 1, reserved: 1, remaining: 0 });
+    expect(await owner.read()).toMatchObject({ error: 'allowance_exhausted' });
+    return Response.json({ facts: [] });
+  });
+  expect(await owner.read()).toMatchObject({ status: 200 });
+  expect(await owner.usage()).toMatchObject({ limit: 1, used: 2, reserved: 0, remaining: 0 });
+  expect(await owner.read()).toMatchObject({ error: 'allowance_exhausted' });
+  expect(fetch).toHaveBeenCalledTimes(2);
+
+  const state = data.get(`quota:account:${owner.record.id}`) as QuotaState;
+  expect(state.periods[quotaWeek(Date.now()).month]).toMatchObject({ limit: 1, used: 2 });
 });
